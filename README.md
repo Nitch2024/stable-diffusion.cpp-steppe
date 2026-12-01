@@ -13,6 +13,45 @@ Diffusion model(SD,Flux,Wan,...) inference in pure C/C++
 ***Note that this project is under active development. \
 API and command-line option may change frequently.***
 
+## Steppe fork
+
+This is a fork of [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) that adds the
+[Steppe](https://github.com/TensorForger/ComfyUI-Steppe) generative latent upscalers by TensorForger. Steppe upscales
+VAE latents in one network pass (no second sampling pass, no prompt); the result is decoded by the usual VAE.
+
+| Model | VAE | What it does |
+| --- | --- | --- |
+| [Steppe-Wan2.1](https://huggingface.co/TensorForger/Steppe-Wan2.1) 200M / 20M | Wan 2.1 VAE (Wan 2.1, Wan 2.2 14B, Qwen-Image, Krea 2) | Images and videos: 2x resolution and/or 2x frame rate |
+| [Steppe-Flux.2](https://huggingface.co/TensorForger/Steppe-Flux.2) 200M / 20M | FLUX.2 VAE (FLUX.2 dev, klein) | Images: 2x resolution |
+| [Steppe-H3-to-Flux.2](https://huggingface.co/TensorForger/Steppe-H3-to-Flux.2) 200M | MiniMax-H3-Image VAE -> FLUX.2 VAE | Decode MiniMax-H3-Image latents through the FLUX.2 decoder |
+
+Only the distilled `1step` checkpoints run here; the multi-step `base` checkpoints are not supported.
+
+Download the weights and VAEs (Python standard library only):
+
+```powershell
+python GetModelWeight.py --models wan flux2 h3
+```
+
+Upscale an image 2x from the command line (CPU, CUDA or Vulkan builds):
+
+```powershell
+sd-cli -M upscale --upscale-model models/steppe/steppe_wan_2_1_200M_1step.safetensors --vae models/vae/wan_2.1_vae.safetensors -i input.png -o output.png
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--upscale-tile-size` | 128 | Tile size in latent cells (8 px each), `0` = no tiling; bounds memory (about 0.6 / 1.3 / 3.3 GB VRAM at 32 / 64 / 128 for the 200M model) |
+| `--steppe-hff` | 0.9 | Sharpness target in `[0, 1]`; negative lets the model choose |
+| `--steppe-guidance` | 1.0 | Distilled guidance, trained on 1 to 3 |
+| `--steppe-seed` | 0 | Noise seed |
+| `--upscale-repeats` | 1 | `2` gives 4x |
+
+Use the FLUX.2 model with `--vae flux2-vae.safetensors`. In DGL scripts, `load_latent_upscaler` and `upscale_latent`
+expose the same options plus temporal upscaling and the H3-to-FLUX.2 translator; see
+[Wan](docs/models/wan.md#steppe-latent-upscaling), [FLUX.2](docs/models/flux2.md) and
+[MiniMax-H3-Image](docs/models/minimax_h3_image.md).
+
 ## 🔥Important News
 
 * **2026/11/11** 🚀 stable-diffusion.cpp adds **Day-0 support for MiniMax-H3-Image**

@@ -4,6 +4,7 @@
 #include "dgl/models/component_sources.h"
 #include "model/upscaler/h3_latent_upscaler.hpp"
 #include "model/upscaler/ltx_latent_upscaler.hpp"
+#include "model/upscaler/steppe_latent_upscaler.hpp"
 
 namespace sd::dgl::models {
     LatentUpscaler::LatentUpscaler(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends)
@@ -32,6 +33,15 @@ namespace sd::dgl::models {
             return runtime_.register_runner_params(runtime_.component, ltx_);
         }
 
+        if (sd_version_is_wan(runtime_.version) || runtime_.version == VERSION_FLUX2) {
+            steppe_ = std::make_shared<Steppe::SteppeLatentUpscalerRunner>(backend, weights, "steppe_upscaler", model_weights,
+                                                                           model_weights->loader().get_metadata());
+            if (!steppe_->model)
+                return false;
+            steppe_->set_conv2d_direct_enabled(runtime_.conv_direct_for(false));
+            return runtime_.register_runner_params(runtime_.component, steppe_);
+        }
+
         h3_ = std::make_shared<H3VUpsampler::H3LatentUpscalerRunner>(backend, weights, "h3_latent_upscaler", model_weights);
         if (!h3_->model || h3_->config.in_channels != 24)
             return false;
@@ -39,7 +49,17 @@ namespace sd::dgl::models {
         return runtime_.register_runner_params(runtime_.component, h3_);
     }
 
+    Tensor<float> LatentUpscaler::upscale_steppe(const Tensor<float>& latent, const Steppe::UpscaleSettings& settings) {
+        return steppe_->compute(n_threads, latent, settings);
+    }
+
+    int LatentUpscaler::steppe_spatial_scale() const {
+        return steppe_ && steppe_->is_translator() ? 1 : 2;
+    }
+
     Tensor<float> LatentUpscaler::upscale(const Tensor<float>& latent, int64_t width, int64_t height) {
+        if (steppe_)
+            return steppe_->compute(n_threads, latent, Steppe::UpscaleSettings{});
         const auto channels = ltx_ ? ltx_->config.in_channels : h3_->config.in_channels;
         const auto rank     = latent.dim();
         if (latent.empty() || (rank != 4 && rank != 5) ||

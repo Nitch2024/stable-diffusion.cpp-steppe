@@ -1,0 +1,33 @@
+# version: 0.0.0
+# docs/models/wan.md — Steppe 2x resolution and 2x frame rate of a video
+
+var {
+    vae_path = "../models/vae/wan_2.1_vae.safetensors"
+    upscaler_path = "../models/latent_upscale_models/steppe_wan_2_1_200M_1step.safetensors"
+
+    input_path = "input.mp4"
+    output_path = "upscaled.avi"
+
+    max_frames = 33
+    spatial = true
+    temporal = true
+    hff = 0.9
+    seed = 0
+}
+
+fn main() {
+    vae = load_vae(vae_path, family = "wan2")
+    upscaler = load_latent_upscaler(upscaler_path, family = "wan2")
+    clip = video::load(input_path, max_frames = max_frames, audio = false)
+    frames = clip.video.frames
+    shape = tensor::shape(frames)
+    count = math::floor((shape[3] - 1) / 4) * 4 + 1
+    pixels = image::to_f32(frames[:, :, :, :count], channels = 3)
+    rng = make_rng("cpu", seed = seed)
+    latent = vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng, posterior = "mode"))
+    upscaled = upscale_latent(upscaler, latent, spatial = spatial, temporal = temporal, hff = hff, seed = seed)
+    output = vae_decode(vae, dit_to_vae_latents(vae, upscaled))
+    fps_num = if temporal { clip.video.fps_num * 2 } else { clip.video.fps_num }
+    video::save(output_path, {frames = output, fps_num = fps_num, fps_den = clip.video.fps_den}, audio = {})
+    return {video = {frames = output, fps_num = fps_num, fps_den = clip.video.fps_den}, latent = upscaled, audio = {}}
+}

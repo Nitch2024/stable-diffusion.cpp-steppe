@@ -260,6 +260,9 @@ struct SDGenerationParams {
 
     int upscale_repeats = 1;
     std::optional<int> upscale_tile_size;
+    std::optional<float> steppe_hff;
+    std::optional<float> steppe_guidance;
+    std::optional<int> steppe_seed;
 
     bool circular = false;
     std::optional<bool> circular_x;

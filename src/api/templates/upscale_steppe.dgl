@@ -1,0 +1,30 @@
+# version: 0.0.0
+
+var {
+    model_path = {{model_path}}
+    vae_path = {{vae_path}}
+    repeats = {{repeats}}
+    tile_size = {{tile_size}}
+    hff = {{hff}}
+    guidance = {{guidance}}
+    seed = {{seed}}
+}
+
+fn enlarge(image, index, vae, upscaler, tile_size, hff, guidance, seed) {
+    shape = tensor::shape(image)
+    width = math::floor(shape[1] / 16) * 16
+    height = math::floor(shape[2] / 16) * 16
+    pixels = tensor::unsqueeze(image::to_f32(image[:, :width, :height], channels = 3), axis = 2)
+    rng = make_rng("cpu", seed = seed)
+    latent = vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng, posterior = "mode", tiling = tiling()))
+    upscaled = upscale_latent(upscaler, latent, tile_size = tile_size, hff = hff, guidance = guidance, seed = seed)
+    frames = vae_decode(vae, dit_to_vae_latents(vae, upscaled), tiling = tiling())
+    return frames[:, :, :, 0]
+}
+
+fn main(input_image) {
+    vae = load_vae(vae_path, family = "wan2"{{vae_options}})
+    upscaler = load_latent_upscaler(model_path, family = "wan2"{{upscaler_options}})
+    image = fold(tensor::to_list(tensor::arange(0, repeats)), input_image, process = enlarge, vae = vae, upscaler = upscaler, tile_size = tile_size, hff = hff, guidance = guidance, seed = seed)
+    return {image = image}
+}

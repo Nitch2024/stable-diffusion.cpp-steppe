@@ -76,6 +76,28 @@ Select optional components when required by your checkpoint or task.
 | [Text to image](../dgl/minimax_h3_image/minimax-h3-image-txt2img.dgl) | MiniMax-H3-Image generation. |
 | [Image editing](../dgl/minimax_h3_image/minimax-h3-image-edit.dgl) | Edit a reference image. |
 
+#### Decoding through FLUX.2 with Steppe
+
+[Steppe-H3-to-Flux.2](https://huggingface.co/TensorForger/Steppe-H3-to-Flux.2)
+turns a MiniMax-H3-Image latent into the FLUX.2 latent of the same image in one
+network pass; the FLUX.2 VAE decoder then keeps fine detail (small faces, text,
+textures) that the H3 decoders lose. Load the translator with
+`load_latent_upscaler` and run `upscale_latent` on the sampled latent; the
+result has the same image size and decodes with the FLUX.2 VAE. The translator
+was benchmarked without a sharpness target, which is its default (`hff = -1`). Only the
+distilled `1step` checkpoint is supported; `python GetModelWeight.py --models h3`
+downloads it with both VAEs.
+
+```
+translator = load_latent_upscaler("steppe_h3_to_flux_2_200M_1step.safetensors", family = "flux2")
+flux2_latent = upscale_latent(translator, latent)
+image = vae_decode(flux2_vae, dit_to_vae_latents(flux2_vae, flux2_latent), tiling = tiling())
+```
+
+| Example | Description |
+| --- | --- |
+| [Text-to-image with a FLUX.2 decode](../dgl/minimax_h3_image/steppe-h3-to-flux2-decode.dgl) | Sample with MiniMax-H3-Image, translate, decode with the FLUX.2 VAE. |
+
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from

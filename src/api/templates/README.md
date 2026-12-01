@@ -18,6 +18,8 @@ during configuration.
 | [video_ltx.dgl](video_ltx.dgl) | LTX video/audio generation and keyframes |
 | `video_h3.dgl` | MiniMax-H3 video/audio generation and references |
 | [upscale.dgl](upscale.dgl) | Standalone image upscaling, including repeats |
+| [upscale_steppe.dgl](upscale_steppe.dgl) | Standalone image upscaling through the Steppe Wan 2.1 latent upscaler |
+| [upscale_steppe_flux2.dgl](upscale_steppe_flux2.dgl) | Standalone image upscaling through the Steppe FLUX.2 latent upscaler |
 
 ## Editing a flow
 

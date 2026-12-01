@@ -9,6 +9,7 @@
 #include "dgl/models/latent_upscaler.h"
 #include "dgl/models/vision_encoder.h"
 #include "dgl/ops/media.h"
+#include "model/upscaler/steppe_latent_upscaler.hpp"
 #include "model/vae/audio_vae.hpp"
 
 namespace sd::dgl {
@@ -67,7 +68,27 @@ namespace sd::dgl {
         const auto& latent = float_tensor(args, "latent");
         const auto width   = args.count("width") ? get_int(args, "width") : 0;
         const auto height  = args.count("height") ? get_int(args, "height") : 0;
-        auto result        = upscaler->upscale(latent, width, height);
+        sd::Tensor<float> result;
+        if (upscaler->is_steppe()) {
+            Steppe::UpscaleSettings settings;
+            settings.spatial  = get_bool(args, "spatial");
+            settings.temporal = get_bool(args, "temporal");
+            // Upscalers were trained around hff 0.9; the translator was benchmarked without a sharpness target.
+            settings.hff      = args.count("hff") ? static_cast<float>(get_number(args, "hff"))
+                                                  : (upscaler->steppe_spatial_scale() == 1 ? -1.f : 0.9f);
+            settings.guidance = static_cast<float>(get_number(args, "guidance"));
+            settings.seed     = static_cast<uint64_t>(get_int(args, "seed"));
+            settings.tile_size    = static_cast<int>(get_int(args, "tile_size"));
+            settings.tile_overlap = static_cast<int>(get_int(args, "tile_overlap"));
+            const auto scale  = settings.spatial ? upscaler->steppe_spatial_scale() : 1;
+            if ((width && width != scale * latent.shape()[0]) || (height && height != scale * latent.shape()[1]))
+                throw std::runtime_error("Steppe sets the output size itself (2x, or 1x for translators); omit width and height");
+            result = upscaler->upscale_steppe(latent, settings);
+        } else {
+            if (get_bool(args, "temporal") || !get_bool(args, "spatial"))
+                throw std::runtime_error("temporal latent upscaling requires a Steppe upscaler");
+            result = upscaler->upscale(latent, width, height);
+        }
         if (result.empty()) {
             throw std::runtime_error("learned latent upscaling failed");
         }

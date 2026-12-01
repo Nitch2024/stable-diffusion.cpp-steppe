@@ -24,6 +24,7 @@ images, audio, and VACE conditioning.
 | umt5_xxl | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/blob/main/split_files/text_encoders/umt5_xxl_fp16.safetensors)<br>[gguf](https://huggingface.co/city96/umt5-xxl-encoder-gguf/tree/main) | `--t5xxl` | Required for the indicated task |
 | clip_vison_h (for Wan2.1 I2V/FLF2V only) | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/blob/main/split_files/clip_vision/clip_vision_h.safetensors) | `--clip_vision` | Required for the indicated task |
 | audio_encoder (for Wan2.2 S2V only) | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/blob/main/split_files/audio_encoders/wav2vec2_large_english_fp16.safetensors) | `--audio-encoder` | Required for the indicated task |
+| Steppe latent upscaler (optional, Wan 2.1 VAE latents) | [safetensors](https://huggingface.co/TensorForger/Steppe-Wan2.1/tree/main) (`steppe_wan_2_1_200M_1step`, `steppe_wan_2_1_20M_1step`) | DGL `load_latent_upscaler` | 1-step checkpoints only |
 
 Use the Wan 2.2 VAE only for TI2V 5B; other variants use the matching Wan 2.1
 VAE shown above. Wan 2.2 A14B T2V/I2V use separate high-noise and low-noise
@@ -93,6 +94,51 @@ CLI and C API generation through dgl.
 | [VACE 14B: reference to video](../dgl/wan/wan2-1-vace-14b-ref2video.dgl) | Condition a reference image. |
 | [VACE 14B: video to video](../dgl/wan/wan2-1-vace-14b-video2video.dgl) | Condition control frames. |
 | [VACE Fun A14B: reference to video](../dgl/wan/wan2-2-vace-fun-a14b-ref2video.dgl) | Use Wan 2.2 VACE experts. |
+
+#### Steppe latent upscaling
+
+[Steppe](https://huggingface.co/TensorForger/Steppe-Wan2.1) upscales Wan 2.1
+VAE latents 2x spatially and/or 2x temporally in one network pass, without a
+second sampling pass. Load it with `load_latent_upscaler` and run
+`upscale_latent` on a diffusion latent (the output of `sample` or
+`vae_to_dit_latents`); decode the result with the Wan 2.1 VAE as usual.
+
+```
+upscaler = load_latent_upscaler("steppe_wan_2_1_200M_1step.safetensors", family = "wan2")
+bigger = upscale_latent(upscaler, latent, spatial = true, temporal = false, hff = 0.9, guidance = 1.0, seed = 0)
+```
+
+- `spatial` doubles width and height; `temporal` turns T latent frames into
+  `1 + 2 * (T - 1)` (for example 81 to 161 video frames). Enable either or both.
+- `hff` sets the target sharpness in `[0, 1]`; a negative value lets the model
+  choose. Without `hff`, upscalers use 0.9 and the H3-to-FLUX.2 translator uses none. `guidance` is the distilled guidance input, trained on 1 to 3.
+- `seed` selects the noise; the CPU MT19937 generator matches the reference
+  implementation's `torch.randn`.
+- `width` and `height` are optional and must equal twice the input size when given.
+- `tile_size` splits the source latent into overlapping square tiles of that many
+  latent cells (8 pixels each, e.g. 32, 64 or 128) to bound memory; `0` (default)
+  disables tiling. `tile_overlap`
+  (default 8 cells) is blended linearly. Tiles share one noise field, so seams stay
+  invisible; results differ slightly from an untiled run.
+- Only the distilled `1step` checkpoints are supported; the multi-step `base`
+  checkpoint is rejected. Frames are not split into windows; the model was
+  trained on clips up to 33 output frames.
+
+For a single image, the CLI upscale mode runs the whole encode, upscale and
+decode chain when `--upscale-model` points to a Steppe checkpoint; pass the
+Wan 2.1 VAE with `--vae`. The VAE runs tiled; `--upscale-tile-size` sets the Steppe
+tile size in latent cells (default 128, `0` disables tiling); `--upscale-repeats 2` gives 4x.
+`--steppe-hff` (default 0.9, negative lets the model choose), `--steppe-guidance`
+(default 1.0) and `--steppe-seed` (default 0) set the matching `upscale_latent` options.
+
+```powershell
+.\bin\Release\sd-cli.exe -M upscale --upscale-model steppe_wan_2_1_200M_1step.safetensors --vae wan_2.1_vae.safetensors -i input.png -o output.png
+```
+
+| Example | Description |
+| --- | --- |
+| [Image 2x upscale](../dgl/wan/steppe-image-upscale.dgl) | Encode an image, upscale the latent, decode. |
+| [Video 2x resolution and frame rate](../dgl/wan/steppe-video-upscale.dgl) | Encode a clip, upscale in space and time, decode. |
 
 #### Run a script
 

@@ -66,6 +66,35 @@ Select optional components when required by your checkpoint or task.
 | [Klein 9B: image editing](../dgl/flux2/flux2-klein-9b-edit.dgl) | Distilled 9B checkpoint. |
 | [Klein Base 9B: text to image](../dgl/flux2/flux2-klein-base-9b-txt2img.dgl) | Base 9B checkpoint. |
 
+#### Steppe latent upscaling
+
+[Steppe-Flux.2](https://huggingface.co/TensorForger/Steppe-Flux.2) upscales
+FLUX.2 latents 2x in one network pass, without a second sampling pass. It works
+for every model that uses the FLUX.2 VAE (FLUX.2 dev and klein). Load it with
+`load_latent_upscaler` and run `upscale_latent` on a diffusion latent (the
+output of `sample` or `vae_to_dit_latents`), then decode with the FLUX.2 VAE.
+Only the distilled `1step` checkpoints are supported; `python GetModelWeight.py
+--models flux2` downloads them with the VAE.
+
+```
+upscaler = load_latent_upscaler("steppe_flux_2_200M_1step.safetensors", family = "flux2")
+bigger = upscale_latent(upscaler, latent, hff = 0.9, guidance = 1.0, seed = 0, tile_size = 128)
+```
+
+`hff`, `guidance`, `seed`, `tile_size` and `tile_overlap` work as for the
+[Wan 2.1 upscaler](wan.md#steppe-latent-upscaling); a tile cell is 8 pixels.
+On the command line use `--upscale-tile-size`, `--steppe-hff`, `--steppe-guidance`
+and `--steppe-seed`.
+The CLI upscale mode runs the whole chain for an image:
+
+```powershell
+.\bin\Release\sd-cli.exe -M upscale --upscale-model steppe_flux_2_200M_1step.safetensors --vae flux2-vae.safetensors -i input.png -o output.png
+```
+
+| Example | Description |
+| --- | --- |
+| [Image 2x upscale](../dgl/flux2/steppe-flux2-image-upscale.dgl) | Encode an image, upscale the latent, decode. |
+
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from

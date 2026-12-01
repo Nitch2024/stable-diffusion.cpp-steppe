@@ -211,6 +211,9 @@ namespace sd {
         bool conv_direct = false;
         int tile_size    = 128;
         int repeats      = 1;
+        float steppe_hff      = 0.9f;  // < 0: no sharpness target
+        float steppe_guidance = 1.0f;
+        int steppe_seed       = 0;
     };
 
     struct OptConfig {

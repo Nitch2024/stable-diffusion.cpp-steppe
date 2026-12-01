@@ -1,0 +1,31 @@
+# version: 0.0.0
+# docs/models/flux2.md — Steppe 2x latent upscaling of an image
+
+var {
+    vae_path = "../models/vae/flux2-vae.safetensors"
+    upscaler_path = "../models/steppe/steppe_flux_2_200M_1step.safetensors"
+
+    input_path = "input.png"
+    output_path = "upscaled.png"
+
+    hff = 0.9
+    guidance = 1.0
+    seed = 0
+    tile_size = 128
+}
+
+fn main() {
+    vae = load_vae(vae_path, family = "flux2")
+    upscaler = load_latent_upscaler(upscaler_path, family = "flux2")
+    image = image::load(input_path)
+    shape = tensor::shape(image)
+    width = math::floor(shape[1] / 16) * 16
+    height = math::floor(shape[2] / 16) * 16
+    pixels = image::to_f32(image[:, :width, :height], channels = 3)
+    rng = make_rng("cpu", seed = seed)
+    latent = vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng, tiling = tiling()))
+    upscaled = upscale_latent(upscaler, latent, hff = hff, guidance = guidance, seed = seed, tile_size = tile_size)
+    output = vae_decode(vae, dit_to_vae_latents(vae, upscaled), tiling = tiling())
+    image::save(output_path, output)
+    return output
+}
