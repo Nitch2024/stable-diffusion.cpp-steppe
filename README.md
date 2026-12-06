@@ -41,7 +41,7 @@ sd-cli -M upscale --upscale-model models/steppe/steppe_wan_2_1_200M_1step.safete
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--upscale-tile-size` | 128 | Tile size in latent cells (8 px each), `0` = no tiling; bounds memory (about 0.6 / 1.3 / 3.3 GB VRAM at 32 / 64 / 128 for the 200M model) |
+| `--upscale-tile-size` | 128 | Tile size in latent cells (8 px each), `0` = no tiling (exact, one pass). The network runs in row bands either way; a 4K output with the 200M model peaks at about 1.65 GB VRAM at 128 and 3.3 GB without tiling |
 | `--steppe-hff` | 0.9 | Sharpness target in `[0, 1]`; negative lets the model choose |
 | `--steppe-guidance` | 1.0 | Distilled guidance, trained on 1 to 3 |
 | `--steppe-seed` | 0 | Noise seed |

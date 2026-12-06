@@ -263,16 +263,29 @@ namespace Steppe {
             blocks["output"] = std::make_shared<Conv2d>(channels, output_channels, std::pair{1, 1});
         }
 
-        // source: [W, H, C, T_lr] -> [W_hr, H_hr, D, T_hr]
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* source, bool spatial, int64_t target_frames) {
-            auto c = ctx->ggml_ctx;
+        // Source resolution part, over the whole image because the group norms need it.
+        // source: [W, H, C, T_lr] -> [W, H, channels, T_lr]
+        ggml_tensor* encode(GGMLRunnerContext* ctx, ggml_tensor* source, bool spatial) {
             auto x = std::dynamic_pointer_cast<Conv2d>(blocks["input_conv"])->forward(ctx, source);
             for (int i = 0; i < num_blocks; ++i)
                 x = std::dynamic_pointer_cast<PlainResidualBlock>(blocks["blocks." + std::to_string(i)])->forward(ctx, x);
+            if (spatial)
+                x = ggml_silu(ctx->ggml_ctx, std::dynamic_pointer_cast<GroupNorm>(blocks[norm_name()])->forward(ctx, x));
+            return x;
+        }
+
+        // Target rows [start, end) of the encoded source; the upsampling convolution reads one halo row on each side.
+        // activated: output of encode() -> [W_hr, end - start, D, T_hr]
+        ggml_tensor* rows(GGMLRunnerContext* ctx, ggml_tensor* activated, int64_t start, int64_t end, bool spatial, int64_t target_frames) {
+            auto c = ctx->ggml_ctx;
+            ggml_tensor* x;
             if (spatial) {
-                x = std::dynamic_pointer_cast<GroupNorm>(blocks[norm_name()])->forward(ctx, x);
-                x = std::dynamic_pointer_cast<Conv2d>(blocks[upsample_name()])->forward(ctx, ggml_silu(c, x));
-                x = pixel_shuffle_2x(c, x);
+                const int64_t h = activated->ne[1], s = start / 2, e = end / 2;
+                const int64_t a = std::max<int64_t>(0, s - 1), b = std::min<int64_t>(h, e + 1);
+                x = std::dynamic_pointer_cast<Conv2d>(blocks[upsample_name()])->forward(ctx, ggml_ext_slice(ctx, activated, 1, a, b));
+                x = pixel_shuffle_2x(c, ggml_ext_slice(ctx, x, 1, s - a, e - a));
+            } else {
+                x = ggml_ext_slice(ctx, activated, 1, start, end);
             }
             const int64_t source_frames = x->ne[3];
             if (!flux && target_frames != source_frames) {
@@ -337,10 +350,22 @@ namespace Steppe {
         }
     };
 
+    // Bands of rows bound the activation memory: only the residual stream is held at full size, attention runs on
+    // whole window rows and the feed-forward reads one halo row on each side, so the result does not depend on them.
+    constexpr int64_t TOKENS_PER_BAND = 16384;
+
     struct AttentionInputs {
-        ggml_tensor* relative_index = nullptr;  // I32 [WINDOW_TOKENS * WINDOW_TOKENS], index = query * 64 + key
-        ggml_tensor* shift_mask     = nullptr;  // F32 [key, query, 1, windows per frame], 0 or -inf
+        ggml_tensor* relative_index = nullptr;           // I32 [WINDOW_TOKENS * WINDOW_TOKENS], index = query * 64 + key
+        std::vector<std::pair<int64_t, int64_t>> bands;  // target rows [start, end), multiples of WINDOW_SIZE
+        std::vector<ggml_tensor*> shift_masks;           // per band: F32 [key, query, 1, windows per frame], 0 or -inf
     };
+
+    static ggml_tensor* join_rows(ggml_context* c, const std::vector<ggml_tensor*>& parts, int dim) {
+        ggml_tensor* out = parts[0];
+        for (size_t i = 1; i < parts.size(); ++i)
+            out = ggml_concat(c, out, parts[i], dim);
+        return out;
+    }
 
     class TransformerBlock : public GGMLBlock {
     protected:
@@ -372,12 +397,12 @@ namespace Steppe {
             return ggml_reshape_4d(c, x, C, W, H, N);
         }
 
-        ggml_tensor* spatial_attention(GGMLRunnerContext* ctx, ggml_tensor* x, const AttentionInputs& inputs) {
+        // x: [D, W, h, N], whole window rows, already cyclically shifted for shifted blocks; mask: nullptr for
+        // unshifted blocks.
+        ggml_tensor* spatial_attention(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* relative_index, ggml_tensor* mask) {
             auto c          = ctx->ggml_ctx;
             const int64_t D = x->ne[0], W = x->ne[1], H = x->ne[2], N = x->ne[3];
             const int64_t hd = config.head_dim, heads = config.heads;
-            if (shift)
-                x = ggml_roll(c, x, 0, static_cast<int>(W - shift), static_cast<int>(H - shift), 0);
             auto qkv        = std::dynamic_pointer_cast<Linear>(blocks[qkv_name()])->forward(ctx, x);
             auto windows    = window_partition(c, qkv);  // [3D, 64, B]
             const int64_t B = windows->ne[2];
@@ -392,24 +417,21 @@ namespace Steppe {
             k      = ggml_cont(c, ggml_permute(c, k, 0, 2, 1, 3));
             v      = ggml_cont(c, ggml_permute(c, v, 1, 2, 0, 3));  // [64, hd, heads, B]
 
-            auto bias = ggml_get_rows(c, ggml_cont(c, ggml_transpose(c, params["relative_bias"])), inputs.relative_index);  // [heads, 4096]
+            auto bias = ggml_get_rows(c, ggml_cont(c, ggml_transpose(c, params["relative_bias"])), relative_index);  // [heads, 4096]
             bias      = ggml_reshape_3d(c, bias, heads, WINDOW_TOKENS, WINDOW_TOKENS);
             bias      = ggml_cont(c, ggml_permute(c, bias, 2, 0, 1, 3));  // [key, query, heads]
 
             auto scores = ggml_mul_mat(c, k, q);  // [key, query, heads, B]
             scores      = ggml_scale(c, scores, 1.0f / std::sqrt(static_cast<float>(hd)));
             scores      = ggml_add(c, scores, bias);
-            if (shift)
-                scores = ggml_add(c, scores, inputs.shift_mask);
+            if (mask != nullptr)
+                scores = ggml_add(c, scores, mask);
             scores   = ggml_soft_max(c, scores);
             auto out = ggml_mul_mat(c, v, scores);  // [hd, query, heads, B]
             out      = ggml_cont(c, ggml_permute(c, out, 0, 2, 1, 3));
             out      = ggml_reshape_3d(c, out, D, WINDOW_TOKENS, B);
             out      = std::dynamic_pointer_cast<Linear>(blocks[attention_output_name()])->forward(ctx, out);
-            out      = window_merge(c, out, W, H, N);
-            if (shift)
-                out = ggml_roll(c, out, 0, shift, shift, 0);
-            return out;
+            return window_merge(c, out, W, H, N);
         }
 
         ggml_tensor* temporal_mixing(GGMLRunnerContext* ctx, ggml_tensor* x) {
@@ -470,12 +492,46 @@ namespace Steppe {
                 return ggml_add(c, h, chunk(index));
             };
             // Wan chunks: attention 0-2, temporal 3-5, feed-forward 6-8; FLUX.2: attention 0-2, feed-forward 3-5.
-            const int ff = flux() ? 3 : 6;
-            tokens       = ggml_add(c, tokens, ggml_mul(c, spatial_attention(ctx, modulate(tokens, 0), inputs), chunk(2)));
-            if (!flux() && tokens->ne[3] > 1)
-                tokens = ggml_add(c, tokens, ggml_mul(c, temporal_mixing(ctx, modulate(tokens, 3)), chunk(5)));
-            tokens = ggml_add(c, tokens, ggml_mul(c, feed_forward(ctx, modulate(tokens, ff)), chunk(ff + 2)));
-            return tokens;
+            const int ff    = flux() ? 3 : 6;
+            const int64_t W = tokens->ne[1], H = tokens->ne[2];
+            // Rows [start, end) of t as a contiguous copy, read after every earlier in-place update of t.
+            auto rows = [&](ggml_tensor* t, int64_t start, int64_t end) {
+                return ggml_cont(c, ggml_view_4d(c, t, t->ne[0], t->ne[1], end - start, t->ne[3], t->nb[1], t->nb[2], t->nb[3],
+                                                 static_cast<size_t>(start) * t->nb[2]));
+            };
+            // t[rows start..] += delta, in place: the residual stream is held once and every band's activations
+            // are freed right after its update (the update chain orders the bands).
+            auto add_rows = [&](ggml_tensor* t, ggml_tensor* delta, int64_t start) {
+                return ggml_acc_inplace(c, t, delta, t->nb[1], t->nb[2], t->nb[3], static_cast<size_t>(start) * t->nb[2]);
+            };
+
+            // Attention bands read and write only their own window rows, so they update the stream in place.
+            // Shifted blocks roll the whole grid once so that every band holds whole windows.
+            auto x = shift ? ggml_roll(c, tokens, 0, static_cast<int>(W - shift), static_cast<int>(H - shift), 0) : tokens;
+            for (size_t b = 0; b < inputs.bands.size(); ++b) {
+                const auto [start, end] = inputs.bands[b];
+                auto attended           = spatial_attention(ctx, modulate(rows(x, start, end), 0), inputs.relative_index,
+                                                            shift ? inputs.shift_masks[b] : nullptr);
+                x                       = add_rows(x, ggml_mul(c, attended, chunk(2)), start);
+            }
+            if (shift)
+                x = ggml_roll(c, x, 0, shift, shift, 0);
+
+            if (!flux() && x->ne[3] > 1) {
+                for (const auto& [start, end] : inputs.bands)
+                    x = add_rows(x, ggml_mul(c, temporal_mixing(ctx, modulate(rows(x, start, end), 3)), chunk(5)), start);
+            }
+
+            // Feed-forward bands read one halo row of their neighbours, so they read the stream before this phase
+            // and accumulate into one copy of it.
+            auto out = ggml_dup(c, x);
+            for (const auto& [start, end] : inputs.bands) {
+                const int64_t top = std::max<int64_t>(0, start - 1), bottom = std::min<int64_t>(H, end + 1);
+                auto h            = feed_forward(ctx, modulate(rows(x, top, bottom), ff));
+                h                 = ggml_ext_slice(ctx, h, 2, start - top, end - top);
+                out               = add_rows(out, ggml_mul(c, h, chunk(ff + 2)), start);
+            }
+            return out;
         }
     };
 
@@ -539,16 +595,29 @@ namespace Steppe {
 
             auto condition = std::dynamic_pointer_cast<ConditioningEncoder>(blocks["conditioning"])
                                  ->forward(ctx, sigma_embedding, hff_embedding, guidance_embedding);
-            auto stacked  = ggml_concat(c, channels_second(noise), channels_second(aligned), 2);
-            auto features = std::dynamic_pointer_cast<Conv2d>(blocks["input_conv"])->forward(ctx, stacked);
-            auto encoded  = std::dynamic_pointer_cast<SourceEncoder>(blocks["source_encoder"])
-                               ->forward(ctx, channels_second(source), W != source->ne[0], T);
-            features      = ggml_add(c, features, encoded);                       // [W, H, D, T]
-            auto tokens   = ggml_cont(c, ggml_permute(c, features, 1, 2, 0, 3));  // [D, W, H, T]
+            auto stacked       = ggml_concat(c, channels_second(noise), channels_second(aligned), 2);  // [W, H, 2C, T]
+            const bool spatial = W != source->ne[0];
+            auto encoder       = std::dynamic_pointer_cast<SourceEncoder>(blocks["source_encoder"]);
+            auto input_conv    = std::dynamic_pointer_cast<Conv2d>(blocks["input_conv"]);
+            auto activated     = encoder->encode(ctx, channels_second(source), spatial);
+            ggml_tensor* frames = nullptr;
             if (frame_embedding != nullptr) {
-                auto frames = std::dynamic_pointer_cast<Projection>(blocks["frame_projection"])->forward(ctx, frame_embedding);
-                tokens      = ggml_add(c, tokens, ggml_reshape_4d(c, frames, config.width, 1, 1, T));
+                frames = std::dynamic_pointer_cast<Projection>(blocks["frame_projection"])->forward(ctx, frame_embedding);
+                frames = ggml_reshape_4d(c, frames, config.width, 1, 1, T);
             }
+            // input_conv(stacked) + source_encoder(source) band by band; the 3x3 convolutions read halo rows.
+            std::vector<ggml_tensor*> parts;
+            for (const auto& [start, end] : inputs.bands) {
+                const int64_t top = std::max<int64_t>(0, start - 1), bottom = std::min<int64_t>(H, end + 1);
+                auto features     = input_conv->forward(ctx, ggml_ext_slice(ctx, stacked, 1, top, bottom));
+                features          = ggml_ext_slice(ctx, features, 1, start - top, end - top);
+                features          = ggml_add(c, features, encoder->rows(ctx, activated, start, end, spatial, T));  // [W, h, D, T]
+                auto band         = ggml_cont(c, ggml_permute(c, features, 1, 2, 0, 3));                       // [D, W, h, T]
+                if (frames != nullptr)
+                    band = ggml_add(c, band, frames);
+                parts.push_back(band);
+            }
+            auto tokens = join_rows(c, parts, 2);
             sd::ggml_graph_cut::mark_graph_cut(tokens, "steppe_upscaler.prelude", "x");
 
             for (int i = 0; i < config.depth; ++i) {
@@ -560,10 +629,13 @@ namespace Steppe {
             auto modulation = std::dynamic_pointer_cast<Linear>(blocks["output_modulation.1"])->forward(ctx, ggml_silu(c, condition));
             auto shift      = ggml_reshape_4d(c, ggml_ext_slice(ctx, modulation, 0, 0, config.width), config.width, 1, 1, 1);
             auto scale      = ggml_reshape_4d(c, ggml_ext_slice(ctx, modulation, 0, config.width, 2 * config.width), config.width, 1, 1, 1);
-            auto h          = ggml_norm(c, tokens, NORM_EPS);
-            h               = ggml_add(c, ggml_mul(c, h, ggml_scale_bias(c, scale, 1.f, 1.f)), shift);
-            h               = std::dynamic_pointer_cast<Linear>(blocks["output"])->forward(ctx, h);  // [C, W, H, T]
-            return ggml_cont(c, ggml_permute(c, h, 3, 0, 1, 2));
+            parts.clear();
+            for (const auto& [start, end] : inputs.bands) {
+                auto h = ggml_norm(c, ggml_ext_slice(ctx, tokens, 2, start, end), NORM_EPS);
+                h      = ggml_add(c, ggml_mul(c, h, ggml_scale_bias(c, scale, 1.f, 1.f)), shift);
+                parts.push_back(std::dynamic_pointer_cast<Linear>(blocks["output"])->forward(ctx, h));  // [C, W, h, T]
+            }
+            return ggml_cont(c, ggml_permute(c, join_rows(c, parts, 2), 3, 0, 1, 2));
         }
     };
 
@@ -690,17 +762,18 @@ namespace Steppe {
             return index;
         }
 
-        // Swin mask of the cyclically shifted grid, in window_partition() order.
-        static sd::Tensor<float> shift_mask(int64_t W, int64_t H) {
+        // Swin mask of the cyclically shifted grid for grid rows [start, end), in window_partition() order of that
+        // band.
+        static sd::Tensor<float> shift_mask(int64_t W, int64_t H, int64_t start, int64_t end) {
             const int shift    = WINDOW_SIZE / 2;
             auto region_of     = [&](int64_t i, int64_t size) { return i < size - WINDOW_SIZE ? 0 : (i < size - shift ? 1 : 2); };
-            const int64_t rows = H / WINDOW_SIZE, cols = W / WINDOW_SIZE;
+            const int64_t rows = (end - start) / WINDOW_SIZE, cols = W / WINDOW_SIZE;
             sd::Tensor<float> mask({WINDOW_TOKENS, WINDOW_TOKENS, 1, rows * cols});
             for (int64_t c = 0; c < cols; ++c)
                 for (int64_t r = 0; r < rows; ++r) {
                     float* m   = mask.data() + (r + rows * c) * WINDOW_TOKENS * WINDOW_TOKENS;
                     auto label = [&](int t) {
-                        return region_of(r * WINDOW_SIZE + t / WINDOW_SIZE, H) * 3 + region_of(c * WINDOW_SIZE + t % WINDOW_SIZE, W);
+                        return region_of(start + r * WINDOW_SIZE + t / WINDOW_SIZE, H) * 3 + region_of(c * WINDOW_SIZE + t % WINDOW_SIZE, W);
                     };
                     for (int q = 0; q < WINDOW_TOKENS; ++q)
                         for (int k = 0; k < WINDOW_TOKENS; ++k)
@@ -801,17 +874,27 @@ namespace Steppe {
             std::vector<float> weight_sum(static_cast<size_t>(W * H), 0.f);
             const int64_t lw = std::min(tile_lr, pw), lh = std::min(tile_lr, ph);
             const int64_t tw = lw * scale, th = lh * scale;
-            const auto mask  = shift_mask(tw, th);
+            // Bands of whole window rows with about TOKENS_PER_BAND tokens over all frames.
+            const int64_t band_rows = std::min<int64_t>(th, std::max<int64_t>(1, TOKENS_PER_BAND / (T * tw * WINDOW_SIZE)) * WINDOW_SIZE);
+            std::vector<std::pair<int64_t, int64_t>> bands;
+            std::vector<sd::Tensor<float>> masks;
+            for (int64_t start = 0; start < th; start += band_rows) {
+                bands.emplace_back(start, std::min(th, start + band_rows));
+                masks.push_back(shift_mask(tw, th, bands.back().first, bands.back().second));
+            }
+            const size_t graph_size = std::max<size_t>(STEPPE_GRAPH_SIZE, static_cast<size_t>(config.depth) * bands.size() * 160 + 4096);
             for (int64_t ty : ys)
                 for (int64_t tx : xs) {
                     const auto tile_source  = crop(padded, tx, ty, lw, lh);
                     const auto tile_noise   = crop(noise, tx * scale, ty * scale, tw, th);
                     const auto tile_aligned = crop(aligned, tx * scale, ty * scale, tw, th);
                     auto get_graph          = [&]() -> ggml_cgraph* {
-                        ggml_cgraph* gf = new_graph_custom(STEPPE_GRAPH_SIZE);
+                        ggml_cgraph* gf = new_graph_custom(graph_size);
                         AttentionInputs inputs;
                         inputs.relative_index = make_input(rel_index);
-                        inputs.shift_mask     = make_input(mask);
+                        inputs.bands          = bands;
+                        for (const auto& mask : masks)
+                            inputs.shift_masks.push_back(make_input(mask));
                         auto runner_ctx       = get_context(gf);
                         ggml_tensor* out      = model->forward(&runner_ctx,
                                                                make_input(tile_noise),
